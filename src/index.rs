@@ -102,7 +102,7 @@ impl With {
 }
 
 /// The newest schema version; see `migrate`.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 /// Longest conversation text `Index::conversation` returns, in bytes.
 const MAX_CONVERSATION: usize = 60_000;
@@ -943,21 +943,39 @@ fn migrate(db: &Connection) -> Result<()> {
     }
     db.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| -> Result<()> {
-        if version(db)? >= VERSION {
+        let from = version(db)?;
+        if from >= VERSION {
             return Ok(());
         }
-        let has_branch = db
-            .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'branch'")?
-            .exists([])?;
-        if !has_branch {
-            db.execute_batch("ALTER TABLE sessions ADD COLUMN branch TEXT NOT NULL DEFAULT ''")?;
+        if from < 1 {
+            let has_branch = db
+                .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'branch'")?
+                .exists([])?;
+            if !has_branch {
+                db.execute_batch(
+                    "ALTER TABLE sessions ADD COLUMN branch TEXT NOT NULL DEFAULT ''",
+                )?;
+            }
+            // Read every log again for the branch, and pull and push
+            // everything again for the transcript paths of other machines.
+            db.execute_batch(
+                "UPDATE sessions SET stamp = '' WHERE path IS NOT NULL;
+                 UPDATE sources SET synced = 0;",
+            )?;
         }
-        // Read every log again for the branch, and pull and push everything
-        // again for the transcript paths of other machines.
-        db.execute_batch(
-            "UPDATE sessions SET stamp = '' WHERE path IS NOT NULL;
-             UPDATE sources SET synced = 0;",
-        )?;
+        if from < 2 {
+            // Read the desktop records again, with the stricter timestamps,
+            // and make the titles of the sessions they belong to searchable.
+            db.execute_batch("UPDATE desktop SET stamp = '' WHERE path IS NOT NULL")?;
+            let pairs: Vec<(String, String)> = {
+                let mut q = db.prepare("SELECT DISTINCT machine, cli_id FROM desktop")?;
+                q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (machine, cli_id) in pairs {
+                index_desktop_title(db, &machine, &cli_id)?;
+            }
+        }
         db.execute_batch(&format!("PRAGMA user_version = {VERSION}"))?;
         Ok(())
     })();
@@ -1737,5 +1755,90 @@ mod tests {
         assert_eq!(title(&ix), "Tie one");
         assert_eq!(ix.find("", 10, true).unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_index_from_the_first_desktop_version_is_repaired() {
+        let (mut ix, dir) = temp_index("v1");
+        put_session(&mut ix, "thor", session("c1", "acme widget", 100));
+        let root = dir.join("app");
+        record(
+            &root,
+            "local_a.json",
+            &desktop_json("local_a", "c1", "Desk title", false),
+        );
+        ix.scan_desktop("thor", Some(&root)).unwrap();
+        // Make it look like version 1 left it: no title rows, a bad time.
+        ix.db
+            .execute_batch(
+                "DELETE FROM messages WHERE role = 'desktop';
+                 UPDATE desktop SET updated = -5;
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        assert!(ix.find("Desk", 10, false).unwrap().is_empty());
+        drop(ix);
+        let mut ix = Index::at(&dir.join("i.db")).unwrap();
+        assert_eq!(ix.find("Desk", 10, false).unwrap().len(), 1);
+        assert_eq!(ix.find("Desk title", 10, false).unwrap().len(), 1);
+        // The record is read again, so the bad time is replaced.
+        assert_eq!(ix.scan_desktop("thor", Some(&root)).unwrap(), 1);
+        assert_eq!(ix.find("", 10, true).unwrap()[0].updated_ms, 2_000_000);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_imported_desktop_title_is_searchable_in_either_order() {
+        let (mut src, dir) = temp_index("order-src");
+        put_session(&mut src, "odin", session("c1", "acme widget", 100));
+        let root = dir.join("app");
+        record(
+            &root,
+            "local_a.json",
+            &desktop_json("local_a", "c1", "Desk title", false),
+        );
+        src.scan_desktop("odin", Some(&root)).unwrap();
+        let mut sessions = Vec::new();
+        let mut desktop = Vec::new();
+        src.export(0, With::ALL, |item| {
+            match item {
+                Item::Session(_) => sessions.push(item),
+                _ => desktop.push(item),
+            }
+            Ok(())
+        })
+        .unwrap();
+        let (mut first, d1) = temp_index("order-a");
+        first
+            .import(
+                "thor",
+                desktop.drain(..).map(Ok).chain(sessions.drain(..).map(Ok)),
+            )
+            .unwrap();
+        assert_eq!(first.find("Desk title", 10, false).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&d1).unwrap();
+
+        // The record arriving after the transcript.
+        let (mut src, dir) = temp_index("order-src2");
+        put_session(&mut src, "odin", session("c1", "acme widget", 100));
+        let root = dir.join("app");
+        record(
+            &root,
+            "local_a.json",
+            &desktop_json("local_a", "c1", "Desk title", false),
+        );
+        src.scan_desktop("odin", Some(&root)).unwrap();
+        let mut items = Vec::new();
+        src.export(0, With::ALL, |i| {
+            items.push(i);
+            Ok(())
+        })
+        .unwrap();
+        let (mut second, d2) = temp_index("order-b");
+        second.import("thor", items.into_iter().map(Ok)).unwrap();
+        assert_eq!(second.find("Desk", 10, false).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&d2).unwrap();
     }
 }

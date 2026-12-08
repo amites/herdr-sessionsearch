@@ -116,6 +116,8 @@ mod tests {
         let bad = br#"{"sessionId":"l","cliSessionId":"c","createdAt":1700000000123,
             "lastActivityAt":99999999999999999}"#;
         assert_eq!(parse(bad, 1).unwrap().updated, 1_700_000_000_123);
+        let late = br#"{"sessionId":"l","cliSessionId":"c","createdAt":1700000000123,"lastActivityAt":-5}"#;
+        assert_eq!(parse(late, 1).unwrap().updated, 1_700_000_000_123);
         let neg = br#"{"sessionId":"l","cliSessionId":"c","createdAt":-5,"lastActivityAt":0}"#;
         let d = parse(neg, 777).unwrap();
         assert_eq!((d.created, d.updated), (777, 777));
