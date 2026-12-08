@@ -151,6 +151,10 @@ says how many on stderr, so later kinds of line will not break it.
 
 ## JSON
 
+Options are read only before a `--`. Everything after it is taken literally,
+so `search --json -- --limit` looks for the text `--limit`. This holds for
+`search`, `list` and `summary`.
+
 `list --json` and `search --json` print one array of sessions, newest first
 for `list`, best match first for `search`. Errors go to stderr with a
 non-zero exit code. `search` takes the same words as the popup, including

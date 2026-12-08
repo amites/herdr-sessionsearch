@@ -44,6 +44,24 @@ Usage:
 
 In the search, `m:NAME` and `a:AGENT` filter by machine and agent.";
 
+/// Splits `args` at the first `--`: what comes before it may hold options,
+/// and what comes after it is taken literally.
+fn split_options(args: &[String]) -> (Vec<String>, Vec<String>) {
+    match args.iter().position(|a| a == "--") {
+        Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
+        None => (args.to_vec(), Vec::new()),
+    }
+}
+
+/// The words, `--json` and `--limit` of a `search`.
+fn search_args(args: &[String]) -> Result<(Vec<String>, bool, usize)> {
+    let (mut head, tail) = split_options(args);
+    let json = take_switch(&mut head, "--json");
+    let limit = take_limit(&mut head, 50)?;
+    head.extend(tail);
+    Ok((head, json, limit))
+}
+
 /// Takes `--name VALUE` out of `args`.
 fn take_flag(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
     let Some(i) = args.iter().position(|a| a == name) else {
@@ -98,8 +116,10 @@ fn session_args(args: &[String]) -> Result<(&str, Agent, &str)> {
 
 fn summary(mut args: Vec<String>) -> Result<()> {
     let verb = (!args.is_empty()).then(|| args.remove(0));
+    let (mut args, tail) = split_options(&args);
     let json = take_switch(&mut args, "--json");
     let model = take_flag(&mut args, "--model")?;
+    args.extend(tail);
     let (machine, agent, id) = session_args(&args)?;
     let ix = Index::open()?;
     match verb.as_deref() {
@@ -651,9 +671,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("search") => {
-            let mut rest = args[1..].to_vec();
-            let json = take_switch(&mut rest, "--json");
-            let limit = take_limit(&mut rest, 50)?;
+            let (rest, json, limit) = search_args(&args[1..])?;
             let mut ix = Index::open()?;
             ix.scan(&me)?;
             let hits = ix.find(&rest.join(" "), limit, json)?;
@@ -666,7 +684,7 @@ fn main() -> Result<()> {
             }
         }
         Some("list") => {
-            let mut rest = args[1..].to_vec();
+            let (mut rest, tail) = split_options(&args[1..]);
             if !take_switch(&mut rest, "--json") {
                 bail!("list only prints JSON: pass --json");
             }
@@ -677,7 +695,7 @@ fn main() -> Result<()> {
                     filters.push(format!("{key}:{v}"));
                 }
             }
-            if let Some(a) = rest.first() {
+            if let Some(a) = rest.first().or(tail.first()) {
                 bail!("unknown argument {a}");
             }
             let mut ix = Index::open()?;
@@ -686,5 +704,44 @@ fn main() -> Result<()> {
         }
         Some("summary") => summary(args[1..].to_vec()),
         Some(a) => bail!("unknown command {a}\n\n{USAGE}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn search_reads_options_only_before_the_double_dash() {
+        let (w, json, limit) = search_args(&words(&["--json", "--limit", "5", "foo"])).unwrap();
+        assert_eq!((w, json, limit), (words(&["foo"]), true, 5));
+        let (w, json, limit) =
+            search_args(&words(&["--json", "--", "--limit", "5", "--json", "-x"])).unwrap();
+        assert_eq!(w, words(&["--limit", "5", "--json", "-x"]));
+        assert!(json);
+        assert_eq!(limit, 50);
+        let (w, json, _) = search_args(&words(&["--", "--json"])).unwrap();
+        assert_eq!((w, json), (words(&["--json"]), false));
+    }
+
+    #[test]
+    fn flags_and_positionals_split_at_the_double_dash() {
+        let (head, tail) = split_options(&words(&["--model", "m", "--", "--odd", "x"]));
+        assert_eq!(
+            (head, tail),
+            (words(&["--model", "m"]), words(&["--odd", "x"]))
+        );
+        let (head, tail) = split_options(&words(&["a", "b"]));
+        assert_eq!((head, tail), (words(&["a", "b"]), Vec::new()));
+        // Positional arguments after `--` may start with a dash.
+        let (mut head, tail) = split_options(&words(&["--json", "--", "thor", "claude", "-id"]));
+        assert!(take_switch(&mut head, "--json"));
+        head.extend(tail);
+        let (m, a, id) = session_args(&head).unwrap();
+        assert_eq!((m, a, id), ("thor", Agent::Claude, "-id"));
     }
 }
