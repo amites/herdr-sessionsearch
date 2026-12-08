@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// What the index keeps of one desktop record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -24,19 +25,6 @@ pub struct Desktop {
     pub updated: i64,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Raw {
-    session_id: Option<String>,
-    cli_session_id: Option<String>,
-    cwd: Option<String>,
-    branch: Option<String>,
-    title: Option<String>,
-    is_archived: Option<bool>,
-    created_at: Option<f64>,
-    last_activity_at: Option<f64>,
-}
-
 /// Where the app keeps its records, on the platforms that have it.
 pub fn root() -> Option<PathBuf> {
     if !cfg!(target_os = "macos") {
@@ -51,22 +39,35 @@ pub fn is_record(name: &str) -> bool {
     name.starts_with("local_") && name.ends_with(".json")
 }
 
-/// Reads one record. Anything that is not a JSON object with a session id
-/// and a Claude Code session id is skipped.
-pub fn parse(raw: &[u8]) -> Option<Desktop> {
-    let r: Raw = serde_json::from_slice(raw).ok()?;
-    let id = r.session_id.filter(|s| !s.is_empty())?;
-    let cli_id = r.cli_session_id.filter(|s| !s.is_empty())?;
-    let created = r.created_at.unwrap_or(0.0) as i64;
+/// A timestamp in milliseconds that can be believed: after the epoch and
+/// no more than a year ahead.
+fn sane(ms: Option<f64>) -> Option<i64> {
+    let limit = chrono::Utc::now().timestamp_millis() + 366 * 86_400_000;
+    ms.filter(|t| *t > 0.0 && *t <= limit as f64)
+        .map(|t| t as i64)
+}
+
+/// Reads one record. `mtime` (milliseconds) is the file's modification
+/// time, used when the record has no believable timestamps. Anything that
+/// is not a JSON object with a session id and a Claude Code session id is
+/// skipped. Each field is read on its own: one of the wrong type is left
+/// out and does not cost the record.
+pub fn parse(raw: &[u8], mtime: i64) -> Option<Desktop> {
+    let v: Value = serde_json::from_slice(raw).ok()?;
+    let text = |key: &str| v[key].as_str().map(str::to_owned);
+    let id = text("sessionId").filter(|s| !s.is_empty())?;
+    let cli_id = text("cliSessionId").filter(|s| !s.is_empty())?;
+    let created = sane(v["createdAt"].as_f64());
+    let updated = sane(v["lastActivityAt"].as_f64());
     Some(Desktop {
         id,
         cli_id,
-        cwd: r.cwd.unwrap_or_default(),
-        branch: r.branch.unwrap_or_default(),
-        title: r.title.unwrap_or_default(),
-        archived: r.is_archived.unwrap_or(false),
-        created,
-        updated: r.last_activity_at.map_or(created, |t| t as i64),
+        cwd: text("cwd").unwrap_or_default(),
+        branch: text("branch").unwrap_or_default(),
+        title: text("title").unwrap_or_default(),
+        archived: v["isArchived"].as_bool().unwrap_or(false),
+        created: created.unwrap_or(mtime),
+        updated: updated.or(created).unwrap_or(mtime),
     })
 }
 
@@ -79,7 +80,7 @@ mod tests {
         let raw = br#"{"sessionId":"local_1","cliSessionId":"abc","cwd":"/acme/app",
             "title":"Fix the acme build","isArchived":true,"createdAt":1000,
             "lastActivityAt":5000,"enabledMcpTools":{"x":["y"]},"model":"m"}"#;
-        let d = parse(raw).unwrap();
+        let d = parse(raw, 9).unwrap();
         assert_eq!(
             (d.id.as_str(), d.cli_id.as_str(), d.title.as_str()),
             ("local_1", "abc", "Fix the acme build")
@@ -90,10 +91,41 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_typed_field_does_not_drop_the_record() {
+        let raw = br#"{"sessionId":"local_1","cliSessionId":"abc","cwd":7,
+            "title":["x"],"isArchived":"yes","branch":null,"createdAt":"soon"}"#;
+        let d = parse(raw, 4242).unwrap();
+        assert_eq!(
+            (d.cwd.as_str(), d.title.as_str(), d.archived),
+            ("", "", false)
+        );
+        assert_eq!((d.created, d.updated), (4242, 4242));
+        // A wrong-typed id still skips the record.
+        assert!(parse(br#"{"sessionId":1,"cliSessionId":"abc"}"#, 1).is_none());
+    }
+
+    #[test]
+    fn timestamps_keep_milliseconds_and_reject_nonsense() {
+        let ok = br#"{"sessionId":"l","cliSessionId":"c","createdAt":1700000000123,
+            "lastActivityAt":1700000009456}"#;
+        let d = parse(ok, 1).unwrap();
+        assert_eq!(
+            (d.created, d.updated),
+            (1_700_000_000_123, 1_700_000_009_456)
+        );
+        let bad = br#"{"sessionId":"l","cliSessionId":"c","createdAt":1700000000123,
+            "lastActivityAt":99999999999999999}"#;
+        assert_eq!(parse(bad, 1).unwrap().updated, 1_700_000_000_123);
+        let neg = br#"{"sessionId":"l","cliSessionId":"c","createdAt":-5,"lastActivityAt":0}"#;
+        let d = parse(neg, 777).unwrap();
+        assert_eq!((d.created, d.updated), (777, 777));
+    }
+
+    #[test]
     fn skips_what_is_not_a_record() {
-        assert!(parse(b"[1,2]").is_none());
-        assert!(parse(b"not json").is_none());
-        assert!(parse(br#"{"sessionId":"local_1"}"#).is_none());
+        assert!(parse(b"[1,2]", 1).is_none());
+        assert!(parse(b"not json", 1).is_none());
+        assert!(parse(br#"{"sessionId":"local_1"}"#, 1).is_none());
         assert!(is_record("local_1.json"));
         assert!(!is_record("settings.json"));
     }

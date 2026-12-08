@@ -38,7 +38,7 @@ Usage:
                                       print the conversation, to be summarized
   herdr-sessionsearch index           index this machine's sessions
   herdr-sessionsearch sync            index, push to the hub, pull from the sources
-  herdr-sessionsearch export [--since N]
+  herdr-sessionsearch export [--since N] [--with desktop,summaries]
                                       print sessions as JSON lines (for sync)
   herdr-sessionsearch import          read JSON lines from stdin
 
@@ -70,8 +70,17 @@ fn take_limit(args: &mut Vec<String>, default: usize) -> Result<usize> {
         .context("--limit needs a number")
 }
 
-fn print_json(me: &str, hits: &[Hit]) -> Result<()> {
-    let list: Vec<_> = hits.iter().map(|h| h.json(me)).collect();
+fn print_json(cfg: &Config, me: &str, hits: &[Hit]) -> Result<()> {
+    // Asking Herdr for its machines is slow, so only when a session needs it.
+    let all = if hits.iter().any(|h| h.machine != me) {
+        cfg.reachable()
+    } else {
+        Vec::new()
+    };
+    let list: Vec<_> = hits
+        .iter()
+        .map(|h| h.json(me, Some(&cfg.target(&all, &h.machine))))
+        .collect();
     let mut out = stdout().lock();
     serde_json::to_writer(&mut out, &list)?;
     writeln!(out)?;
@@ -613,19 +622,19 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("export") => {
-            let since = match args.get(1).map(String::as_str) {
-                Some("--since") => args
-                    .get(2)
-                    .context("--since needs a number")?
-                    .parse()
-                    .context("--since")?,
-                Some(a) => bail!("unknown argument {a}"),
-                None => 0,
-            };
+            let mut rest = args[1..].to_vec();
+            let since = take_flag(&mut rest, "--since")?
+                .map_or(Ok(0), |n| n.parse())
+                .context("--since")?;
+            let with = take_flag(&mut rest, "--with")?
+                .map_or(Ok(index::With::default()), |l| index::With::parse(&l))?;
+            if let Some(a) = rest.first() {
+                bail!("unknown argument {a}");
+            }
             let mut ix = Index::open()?;
             ix.scan(&me)?;
             let mut out = std::io::BufWriter::new(stdout().lock());
-            ix.export(since, |r| {
+            ix.export(since, with, |r| {
                 serde_json::to_writer(&mut out, &r)?;
                 out.write_all(b"\n")?;
                 Ok(())
@@ -634,7 +643,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("import") => {
-            let (n, _) = Index::open()?.import(&me, sync::records(std::io::stdin().lock()))?;
+            let skipped = std::cell::Cell::new(0);
+            let (n, _) =
+                Index::open()?.import(&me, sync::records(std::io::stdin().lock(), &skipped))?;
+            sync::report_skipped(&skipped);
             eprintln!("{n} sessions imported");
             Ok(())
         }
@@ -646,7 +658,7 @@ fn main() -> Result<()> {
             ix.scan(&me)?;
             let hits = ix.find(&rest.join(" "), limit, json)?;
             if json {
-                return print_json(&me, &hits);
+                return print_json(&cfg, &me, &hits);
             }
             match print_hits(&hits) {
                 Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
@@ -670,7 +682,7 @@ fn main() -> Result<()> {
             }
             let mut ix = Index::open()?;
             ix.scan(&me)?;
-            print_json(&me, &ix.find(&filters.join(" "), limit, true)?)
+            print_json(&cfg, &me, &ix.find(&filters.join(" "), limit, true)?)
         }
         Some("summary") => summary(args[1..].to_vec()),
         Some(a) => bail!("unknown command {a}\n\n{USAGE}"),

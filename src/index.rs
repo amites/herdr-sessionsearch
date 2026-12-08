@@ -64,6 +64,43 @@ CREATE TABLE IF NOT EXISTS summaries(
 CREATE INDEX IF NOT EXISTS summaries_indexed ON summaries(indexed);
 ";
 
+/// The kinds of export line besides sessions, which an older version cannot
+/// read, so they are only sent when asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct With {
+    pub desktop: bool,
+    pub summaries: bool,
+}
+
+impl With {
+    pub const ALL: With = With {
+        desktop: true,
+        summaries: true,
+    };
+
+    /// Reads a list such as `desktop,summaries`.
+    pub fn parse(list: &str) -> Result<With> {
+        let mut with = With::default();
+        for kind in list.split(',').filter(|k| !k.is_empty()) {
+            match kind {
+                "desktop" => with.desktop = true,
+                "summaries" => with.summaries = true,
+                other => anyhow::bail!("unknown kind {other} (expected desktop or summaries)"),
+            }
+        }
+        Ok(with)
+    }
+
+    pub fn list(self) -> String {
+        [(self.desktop, "desktop"), (self.summaries, "summaries")]
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, n)| *n)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
 /// The newest schema version; see `migrate`.
 const VERSION: i64 = 1;
 
@@ -158,7 +195,11 @@ pub struct Hit {
     pub id: String,
     pub cwd: String,
     pub title: String,
+    /// Seconds since the epoch.
     pub updated: i64,
+    /// The later of the transcript's time and the desktop app's, in
+    /// milliseconds.
+    pub updated_ms: i64,
     pub messages: i64,
     /// The best matching text, with matches between `\x01` and `\x02`.
     pub snippet: Option<String>,
@@ -170,18 +211,21 @@ pub struct Hit {
 
 impl Hit {
     /// The session as the JSON commands print it. Times are milliseconds.
-    pub fn json(&self, me: &str) -> serde_json::Value {
+    /// `target` is the SSH target of its machine; it is left out for a
+    /// session on this machine.
+    pub fn json(&self, me: &str, target: Option<&str>) -> serde_json::Value {
         let transcript = self.desktop.as_ref().is_none_or(|d| d.transcript);
         serde_json::json!({
             "machine": self.machine,
             "local": self.machine == me,
+            "target": target.filter(|_| self.machine != me),
             "agent": self.agent.as_str(),
             "id": self.id,
             "path": self.path,
             "cwd": self.cwd,
             "branch": self.branch,
             "title": self.title,
-            "updated": self.updated * 1000,
+            "updated": self.updated_ms,
             "turns": transcript.then_some(self.messages),
             "snippet": self.snippet.as_ref().map(|s| s.replace(['\u{1}', '\u{2}'], "")),
             "desktop": self.desktop,
@@ -270,36 +314,57 @@ impl Index {
         };
         let mut files = Vec::new();
         walk(root, &mut files);
-        let mut seen = HashSet::new();
+        let files: Vec<(PathBuf, String)> = files
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| desktop::is_record(&n.to_string_lossy()))
+            })
+            .filter_map(|p| stamp(&p).map(|st| (p, st)))
+            .collect();
+        let seen: HashSet<String> = files
+            .iter()
+            .map(|(p, _)| p.to_string_lossy().into_owned())
+            .collect();
         let mut changed = 0;
         let tx = self.db.transaction()?;
-        for path in files {
-            let named = path
-                .file_name()
-                .is_some_and(|n| desktop::is_record(&n.to_string_lossy()));
-            let (true, Some(st)) = (named, stamp(&path)) else {
-                continue;
-            };
-            let key = path.to_string_lossy().into_owned();
-            seen.insert(key.clone());
-            if known.get(&key) == Some(&st) {
-                continue;
-            }
-            let Some(d) = std::fs::read(&path)
-                .ok()
-                .and_then(|raw| desktop::parse(&raw))
-            else {
-                continue;
-            };
-            store_desktop(&tx, me, &d, Some(&key), Some(&st))?;
-            changed += 1;
-        }
+        // Forget deleted files first, so a copy of the same session in
+        // another folder can take over in this scan.
         for path in known.keys().filter(|p| !seen.contains(*p)) {
+            let cli: Vec<String> = {
+                let mut q =
+                    tx.prepare("SELECT cli_id FROM desktop WHERE machine = ?1 AND path = ?2")?;
+                q.query_map(params![me, path], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
             tx.execute(
                 "DELETE FROM desktop WHERE machine = ?1 AND path = ?2",
                 params![me, path],
             )?;
+            for c in cli {
+                index_desktop_title(&tx, me, &c)?;
+            }
             changed += 1;
+        }
+        for (path, st) in &files {
+            let key = path.to_string_lossy().into_owned();
+            if known.get(&key) == Some(st) {
+                continue;
+            }
+            let mtime = std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as i64);
+            let Some(d) = std::fs::read(path)
+                .ok()
+                .and_then(|raw| desktop::parse(&raw, mtime))
+            else {
+                continue;
+            };
+            if store_desktop(&tx, me, &d, Some(&key), Some(st))? {
+                changed += 1;
+            }
         }
         tx.commit()?;
         Ok(changed)
@@ -358,14 +423,19 @@ impl Index {
     }
 
     /// Everything indexed at or after `since`: sessions with their
-    /// messages, then desktop app records, then summaries.
-    pub fn export(&self, since: i64, mut emit: impl FnMut(Item) -> Result<()>) -> Result<()> {
+    /// messages, then, when asked for, desktop app records and summaries.
+    pub fn export(
+        &self,
+        since: i64,
+        with: With,
+        mut emit: impl FnMut(Item) -> Result<()>,
+    ) -> Result<()> {
         let mut q = self.db.prepare(
             "SELECT rowid, machine, agent, id, cwd, title, started, updated, indexed, path, branch
              FROM sessions WHERE indexed >= ?1 ORDER BY indexed",
         )?;
         let mut msgs = self.db.prepare(
-            "SELECT role, ts, text FROM messages WHERE session = ?1 AND role != 'title' ORDER BY rowid",
+            "SELECT role, ts, text FROM messages WHERE session = ?1 AND role NOT IN ('title', 'desktop') ORDER BY rowid",
         )?;
         let mut rows = q.query([since])?;
         while let Some(r) = rows.next()? {
@@ -401,9 +471,9 @@ impl Index {
         }
         let mut q = self.db.prepare(
             "SELECT machine, id, cli_id, cwd, branch, title, archived, created, updated, indexed
-             FROM desktop WHERE indexed >= ?1 ORDER BY indexed",
+             FROM desktop WHERE ?2 AND indexed >= ?1 ORDER BY indexed",
         )?;
-        let mut rows = q.query([since])?;
+        let mut rows = q.query(params![since, with.desktop])?;
         while let Some(r) = rows.next()? {
             emit(Item::Desktop(DesktopRecord {
                 machine: r.get(0)?,
@@ -422,9 +492,9 @@ impl Index {
         }
         let mut q = self.db.prepare(
             "SELECT machine, agent, id, summary, model, stamp, created, indexed
-             FROM summaries WHERE indexed >= ?1 ORDER BY indexed",
+             FROM summaries WHERE ?2 AND indexed >= ?1 ORDER BY indexed",
         )?;
-        let mut rows = q.query([since])?;
+        let mut rows = q.query(params![since, with.summaries])?;
         while let Some(r) = rows.next()? {
             let agent: String = r.get(1)?;
             let Some(agent) = Agent::from_str(&agent) else {
@@ -533,6 +603,7 @@ impl Index {
                 cwd: r.get(3)?,
                 title: r.get(4)?,
                 updated: r.get(5)?,
+                updated_ms: r.get::<_, i64>(5)? * 1000,
                 messages: r.get(6)?,
                 snippet: r.get(7)?,
                 path: r.get(8)?,
@@ -578,11 +649,11 @@ impl Index {
         self.attach_desktop(&mut hits)?;
         if desktop_only {
             hits.extend(self.desktop_only(&words, query.is_some(), machine, agent)?);
-            if query.is_none() {
-                hits.sort_by_key(|h| std::cmp::Reverse(h.updated));
-            }
-            hits.truncate(limit);
         }
+        if query.is_none() {
+            hits.sort_by_key(|h| std::cmp::Reverse(h.updated_ms));
+        }
+        hits.truncate(limit);
         Ok(hits)
     }
 
@@ -623,6 +694,8 @@ impl Index {
             if h.branch.is_empty() {
                 h.branch = d.branch.clone();
             }
+            h.updated_ms = h.updated_ms.max(d.updated);
+            h.updated = h.updated_ms / 1000;
             h.desktop = Some(DesktopInfo {
                 id: d.id.clone(),
                 title: d.title.clone(),
@@ -684,6 +757,7 @@ impl Index {
                 id: cli_id,
                 cwd,
                 updated: updated / 1000,
+                updated_ms: updated,
                 messages: 0,
                 snippet: matching.then(|| title.clone()),
                 path: None,
@@ -765,6 +839,9 @@ impl Index {
         text: &str,
         model: &str,
     ) -> Result<()> {
+        if text.trim().is_empty() {
+            anyhow::bail!("the summary is empty");
+        }
         let stamp = self
             .stamp_of(machine, agent, id)?
             .with_context(|| format!("no such session: {machine} {} {id}", agent.as_str()))?;
@@ -817,7 +894,8 @@ impl Index {
                 .with_context(|| format!("no such session: {machine} {} {id}", agent.as_str()));
         };
         let mut q = self.db.prepare(
-            "SELECT role, text FROM messages WHERE session = ?1 AND role != 'title' ORDER BY rowid",
+            "SELECT role, text FROM messages WHERE session = ?1 AND role NOT IN ('title', 'desktop')
+             ORDER BY rowid",
         )?;
         let parts: Vec<String> = q
             .query_map([rowid], |r| {
@@ -951,11 +1029,49 @@ fn store_in(
     for m in &s.messages {
         insert.execute(params![m.text, m.role, m.ts, rowid])?;
     }
+    if agent == Agent::Claude {
+        index_desktop_title(db, machine, &s.id)?;
+    }
     Ok(true)
 }
 
-/// Stores a desktop app record. Returns false when the stored copy is
-/// newer than an imported one.
+/// Makes the desktop app's title of a Claude session searchable, or takes
+/// it out again when the app no longer has one. Only the newest record of
+/// the session counts.
+fn index_desktop_title(db: &Connection, machine: &str, cli_id: &str) -> Result<()> {
+    let session: Option<i64> = db
+        .query_row(
+            "SELECT rowid FROM sessions WHERE machine = ?1 AND agent = 'claude' AND id = ?2",
+            params![machine, cli_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(rowid) = session else { return Ok(()) };
+    db.execute(
+        "DELETE FROM messages WHERE session = ?1 AND role = 'desktop'",
+        [rowid],
+    )?;
+    let title: Option<(String, i64)> = db
+        .query_row(
+            "SELECT title, created FROM desktop WHERE machine = ?1 AND cli_id = ?2
+             ORDER BY updated DESC, id LIMIT 1",
+            params![machine, cli_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((title, created)) = title.filter(|(t, _)| !t.is_empty()) {
+        db.execute(
+            "INSERT INTO messages(text, role, ts, session) VALUES (?1, 'desktop', ?2, ?3)",
+            params![title, created / 1000, rowid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Stores a desktop app record. Returns false when it lost: an imported
+/// record loses to a newer stored one, and when two files of this machine
+/// have the same session id, the one with the newest activity (then the
+/// greatest path) wins, so the choice does not change from scan to scan.
 fn store_desktop(
     db: &Connection,
     machine: &str,
@@ -963,15 +1079,21 @@ fn store_desktop(
     path: Option<&str>,
     stamp: Option<&str>,
 ) -> Result<bool> {
-    let old: Option<i64> = db
+    let old: Option<(i64, Option<String>, String)> = db
         .query_row(
-            "SELECT updated FROM desktop WHERE machine = ?1 AND id = ?2",
+            "SELECT updated, path, cli_id FROM desktop WHERE machine = ?1 AND id = ?2",
             params![machine, d.id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if path.is_none() && old.is_some_and(|u| u >= d.updated) {
-        return Ok(false);
+    if let Some((updated, old_path, _)) = &old {
+        match (path, old_path) {
+            (None, _) if *updated >= d.updated => return Ok(false),
+            (Some(p), Some(o)) if p != o && (d.updated, p) < (*updated, o.as_str()) => {
+                return Ok(false);
+            }
+            _ => {}
+        }
     }
     db.execute(
         "INSERT OR REPLACE INTO desktop
@@ -992,6 +1114,10 @@ fn store_desktop(
             stamp
         ],
     )?;
+    index_desktop_title(db, machine, &d.cli_id)?;
+    if let Some((_, _, old_cli)) = old.filter(|(_, _, c)| *c != d.cli_id) {
+        index_desktop_title(db, machine, &old_cli)?;
+    }
     Ok(true)
 }
 
@@ -1093,7 +1219,7 @@ mod tests {
         assert_eq!(ix.search("", 10).unwrap().len(), 1);
 
         let mut out = Vec::new();
-        ix.export(0, |r| {
+        ix.export(0, With::default(), |r| {
             out.push(r);
             Ok(())
         })
@@ -1154,11 +1280,11 @@ mod tests {
         s.branch = "feat/acme".into();
         put_session(&mut ix, "thor", s);
         let hits = ix.find("widget", 10, true).unwrap();
-        let v = hits[0].json("thor");
+        let v = hits[0].json("thor", None);
         let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         let mut want = [
-            "machine", "local", "agent", "id", "path", "cwd", "branch", "title", "updated",
-            "turns", "snippet", "desktop",
+            "machine", "local", "target", "agent", "id", "path", "cwd", "branch", "title",
+            "updated", "turns", "snippet", "desktop",
         ];
         want.sort_unstable();
         let mut keys = keys;
@@ -1173,9 +1299,13 @@ mod tests {
         assert!(v["desktop"].is_null());
         // The match markers are not part of the JSON.
         assert!(!v["snippet"].as_str().unwrap().contains('\u{1}'));
-        assert_eq!(hits[0].json("odin")["local"], false);
+        assert_eq!(hits[0].json("odin", None)["local"], false);
+        // Only a session on another machine has an SSH target.
+        assert!(v["target"].is_null());
+        assert!(hits[0].json("thor", Some("me@thor"))["target"].is_null());
+        assert_eq!(hits[0].json("odin", Some("me@thor"))["target"], "me@thor");
         // A plain listing has no snippet.
-        assert!(ix.find("", 10, true).unwrap()[0].json("thor")["snippet"].is_null());
+        assert!(ix.find("", 10, true).unwrap()[0].json("thor", None)["snippet"].is_null());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1204,14 +1334,22 @@ mod tests {
 
         let hits = ix.find("", 10, true).unwrap();
         assert_eq!(hits.len(), 2);
-        let enriched = hits.iter().find(|h| h.id == "c1").unwrap().json("thor");
+        let enriched = hits
+            .iter()
+            .find(|h| h.id == "c1")
+            .unwrap()
+            .json("thor", None);
         assert_eq!(enriched["title"], "Acme widget fix");
         assert_eq!(enriched["desktop"]["id"], "local_a");
         assert_eq!(enriched["desktop"]["transcript"], true);
         assert_eq!(enriched["desktop"]["archived"], false);
         assert_eq!(enriched["turns"], 1);
 
-        let only = hits.iter().find(|h| h.id == "gone").unwrap().json("thor");
+        let only = hits
+            .iter()
+            .find(|h| h.id == "gone")
+            .unwrap()
+            .json("thor", None);
         assert_eq!(only["agent"], "claude");
         assert!(only["path"].is_null());
         assert!(only["turns"].is_null());
@@ -1347,22 +1485,27 @@ mod tests {
 
         // The lines survive a trip through JSON text, as over ssh.
         let mut lines = Vec::new();
-        a.export(0, |item| {
+        a.export(0, With::ALL, |item| {
             lines.push(serde_json::to_string(&item)?);
             Ok(())
         })
         .unwrap();
         assert_eq!(lines.len(), 4);
         let text = lines.join("\n");
+        let skipped = std::cell::Cell::new(0);
         let (n, last) = b
-            .import("thor", crate::sync::records(text.as_bytes()))
+            .import("thor", crate::sync::records(text.as_bytes(), &skipped))
             .unwrap();
         assert_eq!(n, 4);
         assert!(last > 0);
 
         let hits = b.find("", 10, true).unwrap();
         assert_eq!(hits.len(), 2);
-        let c1 = hits.iter().find(|h| h.id == "c1").unwrap().json("thor");
+        let c1 = hits
+            .iter()
+            .find(|h| h.id == "c1")
+            .unwrap()
+            .json("thor", None);
         assert_eq!(c1["local"], false);
         assert_eq!(c1["path"], "/acme/log.jsonl");
         assert_eq!(c1["desktop"]["id"], "local_a");
@@ -1374,7 +1517,7 @@ mod tests {
         // The same lines again change nothing; an older summary loses and
         // a newer one wins.
         let (n, _) = b
-            .import("thor", crate::sync::records(text.as_bytes()))
+            .import("thor", crate::sync::records(text.as_bytes(), &skipped))
             .unwrap();
         assert_eq!(n, 0);
         let line = |created: i64, summary: &str| {
@@ -1445,6 +1588,154 @@ mod tests {
         ix.set_synced("odin", 5).unwrap();
         drop(ix);
         assert_eq!(Index::at(&file).unwrap().synced("odin").unwrap(), 5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn export_lines(ix: &Index, with: With) -> Vec<serde_json::Value> {
+        let mut lines = Vec::new();
+        ix.export(0, with, |item| {
+            lines.push(serde_json::to_value(&item)?);
+            Ok(())
+        })
+        .unwrap();
+        lines
+    }
+
+    #[test]
+    fn export_sends_only_sessions_unless_asked() {
+        let (mut ix, dir) = temp_index("with");
+        put_session(&mut ix, "odin", session("c1", "acme widget", 100));
+        let root = dir.join("app");
+        record(
+            &root,
+            "local_a.json",
+            &desktop_json("local_a", "c1", "Acme", false),
+        );
+        ix.scan_desktop("odin", Some(&root)).unwrap();
+        ix.put_summary("odin", Agent::Claude, "c1", "Done", "m")
+            .unwrap();
+        let old = export_lines(&ix, With::default());
+        assert_eq!(old.len(), 1);
+        assert!(old[0].get("session").is_some());
+        assert_eq!(export_lines(&ix, With::parse("desktop").unwrap()).len(), 2);
+        assert_eq!(
+            export_lines(&ix, With::parse("desktop,summaries").unwrap()).len(),
+            3
+        );
+        assert!(With::parse("bogus").is_err());
+        assert_eq!(With::ALL.list(), "desktop,summaries");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn import_skips_lines_of_unknown_kinds() {
+        let (mut ix, dir) = temp_index("skip");
+        let (mut other, dir2) = temp_index("skip-src");
+        put_session(&mut other, "odin", session("c1", "acme widget", 100));
+        let good = export_lines(&other, With::default())[0].to_string();
+        let text = format!("{{\"machine\":\"odin\",\"future\":{{}}}}\nnot json\n\n{good}\n[1]\n");
+        let skipped = std::cell::Cell::new(0);
+        let (n, _) = ix
+            .import("thor", crate::sync::records(text.as_bytes(), &skipped))
+            .unwrap();
+        assert_eq!((n, skipped.get()), (1, 3));
+        assert_eq!(ix.find("widget", 10, false).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir2).unwrap();
+    }
+
+    #[test]
+    fn an_empty_summary_is_refused_and_stores_nothing() {
+        let (mut ix, dir) = temp_index("empty");
+        put_session(&mut ix, "thor", session("c1", "acme widget", 100));
+        assert!(
+            ix.put_summary("thor", Agent::Claude, "c1", " \n\t", "m")
+                .is_err()
+        );
+        assert!(
+            ix.put_summary("thor", Agent::Claude, "c1", "", "m")
+                .is_err()
+        );
+        assert!(
+            export_lines(&ix, With::ALL)
+                .iter()
+                .all(|l| l.get("summary").is_none())
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_desktop_title_is_searchable_and_activity_keeps_summaries_fresh() {
+        let (mut ix, dir) = temp_index("title");
+        put_session(&mut ix, "thor", session("c1", "acme widget", 100));
+        ix.put_summary("thor", Agent::Claude, "c1", "Done", "m")
+            .unwrap();
+        let root = dir.join("app");
+        record(
+            &root,
+            "local_a.json",
+            &desktop_json("local_a", "c1", "Quarterly zebra report", false),
+        );
+        ix.scan_desktop("thor", Some(&root)).unwrap();
+
+        let hits = ix.find("zebra", 10, false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "c1");
+        // The later of the transcript and the desktop activity.
+        assert_eq!(hits[0].json("thor", None)["updated"], 2_000_000);
+        // Desktop activity does not change the transcript, so the summary holds.
+        assert!(ix.summary("thor", Agent::Claude, "c1").unwrap().is_some());
+        // The title is not part of the conversation text, nor of old exports.
+        assert!(
+            !ix.conversation("thor", Agent::Claude, "c1")
+                .unwrap()
+                .contains("zebra")
+        );
+        assert!(
+            !export_lines(&ix, With::default())[0]
+                .to_string()
+                .contains("zebra")
+        );
+
+        // It survives the transcript being indexed again, and goes with the record.
+        put_session(&mut ix, "thor", session("c1", "acme widget grows", 300));
+        assert_eq!(ix.find("zebra", 10, false).unwrap().len(), 1);
+        std::fs::remove_file(root.join("acct/org/local_a.json")).unwrap();
+        ix.scan_desktop("thor", Some(&root)).unwrap();
+        assert!(ix.find("zebra", 10, false).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_session_id_in_two_folders_picks_one_file_and_keeps_it() {
+        let (mut ix, dir) = temp_index("dup");
+        let root = dir.join("app");
+        let write = |org: &str, title: &str, at: i64| {
+            let place = root.join(org);
+            std::fs::create_dir_all(&place).unwrap();
+            let body =
+                desktop_json("local_a", "c1", title, false).replace("2000000", &at.to_string());
+            std::fs::write(place.join("local_a.json"), body).unwrap();
+        };
+        write("org1", "Older copy", 3_000_000);
+        write("org2", "Newest copy", 4_000_000);
+        ix.scan_desktop("thor", Some(&root)).unwrap();
+        let title = |ix: &Index| ix.find("", 10, true).unwrap()[0].title.clone();
+        assert_eq!(title(&ix), "Newest copy");
+        // Scanning again changes nothing, whichever file is read first.
+        for _ in 0..3 {
+            assert_eq!(ix.scan_desktop("thor", Some(&root)).unwrap(), 0);
+            assert_eq!(title(&ix), "Newest copy");
+        }
+        // The same activity time is decided by the path.
+        write("org1", "Tie one", 4_000_000);
+        ix.scan_desktop("thor", Some(&root)).unwrap();
+        assert_eq!(title(&ix), "Newest copy");
+        // When the winner goes, the other takes over.
+        std::fs::remove_file(root.join("org2/local_a.json")).unwrap();
+        ix.scan_desktop("thor", Some(&root)).unwrap();
+        assert_eq!(title(&ix), "Tie one");
+        assert_eq!(ix.find("", 10, true).unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

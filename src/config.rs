@@ -155,6 +155,11 @@ impl Config {
             })
     }
 
+    /// The SSH target for `machine`, as resuming there uses it.
+    pub fn target(&self, all: &[Reach], machine: &str) -> String {
+        self.find(all, machine).target
+    }
+
     pub fn sources(&self) -> Vec<Reach> {
         let me = self.me();
         let all = self.reachable();
