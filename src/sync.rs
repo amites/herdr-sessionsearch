@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 
 use crate::config::{Config, Reach};
-use crate::index::{Index, Record};
+use crate::index::{Index, Item};
 use crate::shell::quote;
 
 pub fn ssh(target: &str) -> Command {
@@ -23,8 +23,8 @@ pub fn reachable(target: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Reads JSON lines of records.
-pub fn records(input: impl Read) -> impl Iterator<Item = Result<Record>> {
+/// Reads JSON lines of sessions, desktop records and summaries.
+pub fn records(input: impl Read) -> impl Iterator<Item = Result<Item>> {
     BufReader::new(input)
         .lines()
         .filter(|l| l.as_ref().map_or(true, |l| !l.trim().is_empty()))
@@ -83,8 +83,10 @@ pub fn push(ix: &Index, cfg: &Config, me: &str, hub: &Reach) -> Result<usize> {
     let sent = {
         let mut input = BufWriter::new(child.stdin.take().context("ssh stdin")?);
         let r = ix.export(since, |r| {
-            if r.machine == me {
-                last = last.max(r.indexed);
+            // Summaries are sent whatever machine their session is on:
+            // they were written here.
+            if r.machine() == me || matches!(r, Item::Summary(_)) {
+                last = last.max(r.indexed());
                 n += 1;
                 serde_json::to_writer(&mut input, &r)?;
                 input.write_all(b"\n")?;

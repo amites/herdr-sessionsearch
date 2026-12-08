@@ -1,11 +1,12 @@
 mod config;
+mod desktop;
 mod index;
 mod open;
 mod parse;
 mod shell;
 mod sync;
 
-use std::io::{Write, stdout};
+use std::io::{Read, Write, stdout};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -18,13 +19,23 @@ use crossterm::{cursor, execute, queue, terminal};
 
 use config::Config;
 use index::{Hit, Index};
+use parse::Agent;
 
 const USAGE: &str = "\
 Search Claude Code, Codex and pi sessions on all your machines.
 
 Usage:
   herdr-sessionsearch                 open the search popup
-  herdr-sessionsearch search WORDS    print matching sessions
+  herdr-sessionsearch search [--json] [--limit N] WORDS
+                                      print matching sessions
+  herdr-sessionsearch list --json [--limit N] [--machine M] [--agent A]
+                                      print the latest sessions as a JSON array
+  herdr-sessionsearch summary get --json MACHINE AGENT ID
+                                      print the cached summary as JSON, or null
+  herdr-sessionsearch summary put MACHINE AGENT ID [--model M]
+                                      cache the summary text read from stdin
+  herdr-sessionsearch summary text MACHINE AGENT ID
+                                      print the conversation, to be summarized
   herdr-sessionsearch index           index this machine's sessions
   herdr-sessionsearch sync            index, push to the hub, pull from the sources
   herdr-sessionsearch export [--since N]
@@ -32,6 +43,83 @@ Usage:
   herdr-sessionsearch import          read JSON lines from stdin
 
 In the search, `m:NAME` and `a:AGENT` filter by machine and agent.";
+
+/// Takes `--name VALUE` out of `args`.
+fn take_flag(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
+    let Some(i) = args.iter().position(|a| a == name) else {
+        return Ok(None);
+    };
+    if i + 1 >= args.len() {
+        bail!("{name} needs a value");
+    }
+    let value = args.remove(i + 1);
+    args.remove(i);
+    Ok(Some(value))
+}
+
+/// Takes a switch such as `--json` out of `args`.
+fn take_switch(args: &mut Vec<String>, name: &str) -> bool {
+    let found = args.iter().any(|a| a == name);
+    args.retain(|a| a != name);
+    found
+}
+
+fn take_limit(args: &mut Vec<String>, default: usize) -> Result<usize> {
+    take_flag(args, "--limit")?
+        .map_or(Ok(default), |n| n.parse())
+        .context("--limit needs a number")
+}
+
+fn print_json(me: &str, hits: &[Hit]) -> Result<()> {
+    let list: Vec<_> = hits.iter().map(|h| h.json(me)).collect();
+    let mut out = stdout().lock();
+    serde_json::to_writer(&mut out, &list)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+/// `MACHINE AGENT ID` of a summary command.
+fn session_args(args: &[String]) -> Result<(&str, Agent, &str)> {
+    let [machine, agent, id] = args else {
+        bail!("expected MACHINE AGENT ID\n\n{USAGE}");
+    };
+    let agent = Agent::from_str(agent).with_context(|| format!("unknown agent {agent}"))?;
+    Ok((machine, agent, id))
+}
+
+fn summary(mut args: Vec<String>) -> Result<()> {
+    let verb = (!args.is_empty()).then(|| args.remove(0));
+    let json = take_switch(&mut args, "--json");
+    let model = take_flag(&mut args, "--model")?;
+    let (machine, agent, id) = session_args(&args)?;
+    let ix = Index::open()?;
+    match verb.as_deref() {
+        Some("get") => {
+            let found = ix.summary(machine, agent, id)?;
+            if json {
+                println!("{}", serde_json::to_string(&found)?);
+            } else if let Some(s) = found {
+                println!("{}", s.summary);
+            } else {
+                std::process::exit(1);
+            }
+        }
+        Some("put") => {
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text)?;
+            ix.put_summary(
+                machine,
+                agent,
+                id,
+                text.trim(),
+                model.as_deref().unwrap_or(""),
+            )?;
+        }
+        Some("text") => print!("{}", ix.conversation(machine, agent, id)?),
+        _ => bail!("expected get, put or text\n\n{USAGE}"),
+    }
+    Ok(())
+}
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -551,13 +639,40 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("search") => {
+            let mut rest = args[1..].to_vec();
+            let json = take_switch(&mut rest, "--json");
+            let limit = take_limit(&mut rest, 50)?;
             let mut ix = Index::open()?;
             ix.scan(&me)?;
-            match print_hits(&ix.search(&args[1..].join(" "), 50)?) {
+            let hits = ix.find(&rest.join(" "), limit, json)?;
+            if json {
+                return print_json(&me, &hits);
+            }
+            match print_hits(&hits) {
                 Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
                 _ => Ok(()),
             }
         }
+        Some("list") => {
+            let mut rest = args[1..].to_vec();
+            if !take_switch(&mut rest, "--json") {
+                bail!("list only prints JSON: pass --json");
+            }
+            let limit = take_limit(&mut rest, 500)?;
+            let mut filters = Vec::new();
+            for (flag, key) in [("--machine", "m"), ("--agent", "a")] {
+                if let Some(v) = take_flag(&mut rest, flag)? {
+                    filters.push(format!("{key}:{v}"));
+                }
+            }
+            if let Some(a) = rest.first() {
+                bail!("unknown argument {a}");
+            }
+            let mut ix = Index::open()?;
+            ix.scan(&me)?;
+            print_json(&me, &ix.find(&filters.join(" "), limit, true)?)
+        }
+        Some("summary") => summary(args[1..].to_vec()),
         Some(a) => bail!("unknown command {a}\n\n{USAGE}"),
     }
 }
