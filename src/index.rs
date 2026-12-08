@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::config;
@@ -327,7 +327,11 @@ impl Index {
             .map(|(p, _)| p.to_string_lossy().into_owned())
             .collect();
         let mut changed = 0;
-        let tx = self.db.transaction()?;
+        // Take the write lock up front: a deferred transaction that reads
+        // first fails at once if another connection writes meanwhile.
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Forget deleted files first, so a copy of the same session in
         // another folder can take over in this scan.
         for path in known.keys().filter(|p| !seen.contains(*p)) {
@@ -381,7 +385,11 @@ impl Index {
         let known: std::collections::HashMap<String, String> = known.into_iter().collect();
         let mut seen = HashSet::new();
         let mut changed = 0;
-        let tx = self.db.transaction()?;
+        // Take the write lock up front: a deferred transaction that reads
+        // first fails at once if another connection writes meanwhile.
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for agent in Agent::ALL {
             let mut files = Vec::new();
             walk(&agent.root(), &mut files);
@@ -524,10 +532,16 @@ impl Index {
         me: &str,
         items: impl Iterator<Item = Result<Item>>,
     ) -> Result<(usize, i64)> {
-        let tx = self.db.transaction()?;
+        // Read every item before the transaction opens, so a slow stream
+        // (an export over ssh) doesn't hold the write lock.
+        let items = items.collect::<Result<Vec<_>>>()?;
+        // Take the write lock up front: a deferred transaction that reads
+        // first fails at once if another connection writes meanwhile.
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (mut n, mut last) = (0, 0);
         for item in items {
-            let item = item?;
             last = last.max(item.indexed());
             let stored = match item {
                 Item::Session(r) if r.machine != me => {
@@ -1194,6 +1208,43 @@ mod tests {
                 text: text.into(),
             }],
         }
+    }
+
+    #[test]
+    fn import_lets_another_connection_write_while_items_stream_in() {
+        // A sync pulls and pushes at once: the push records its mark on its
+        // own connection while the pull is still reading the remote export.
+        let dir = std::env::temp_dir().join(format!("hss-test-concurrent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("i.db");
+        let mut ix = Index::at(&file).unwrap();
+        let other = Index::at(&file).unwrap();
+        other.db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let rec = |id: &str| {
+            Ok(Item::Session(Record {
+                machine: "odin".into(),
+                agent: Agent::Codex,
+                indexed: 5,
+                path: None,
+                session: session(id, "streamed", 10),
+            }))
+        };
+        let mut pushed = None;
+        let items = vec![rec("a"), rec("b")]
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                if i == 1 {
+                    pushed = Some(other.set_synced("push:hub", 7));
+                }
+                r
+            });
+        let (n, _) = ix.import("thor", items).unwrap();
+        assert_eq!(n, 2);
+        pushed.unwrap().unwrap();
+        assert_eq!(ix.synced("push:hub").unwrap(), 7);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
