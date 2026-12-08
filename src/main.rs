@@ -1,11 +1,12 @@
 mod config;
+mod desktop;
 mod index;
 mod open;
 mod parse;
 mod shell;
 mod sync;
 
-use std::io::{Write, stdout};
+use std::io::{Read, Write, stdout};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -18,20 +19,136 @@ use crossterm::{cursor, execute, queue, terminal};
 
 use config::Config;
 use index::{Hit, Index};
+use parse::Agent;
 
 const USAGE: &str = "\
 Search Claude Code, Codex and pi sessions on all your machines.
 
 Usage:
   herdr-sessionsearch                 open the search popup
-  herdr-sessionsearch search WORDS    print matching sessions
+  herdr-sessionsearch search [--json] [--limit N] WORDS
+                                      print matching sessions
+  herdr-sessionsearch list --json [--limit N] [--machine M] [--agent A]
+                                      print the latest sessions as a JSON array
+  herdr-sessionsearch summary get --json MACHINE AGENT ID
+                                      print the cached summary as JSON, or null
+  herdr-sessionsearch summary put MACHINE AGENT ID [--model M]
+                                      cache the summary text read from stdin
+  herdr-sessionsearch summary text MACHINE AGENT ID
+                                      print the conversation, to be summarized
   herdr-sessionsearch index           index this machine's sessions
   herdr-sessionsearch sync            index, push to the hub, pull from the sources
-  herdr-sessionsearch export [--since N]
+  herdr-sessionsearch export [--since N] [--with desktop,summaries]
                                       print sessions as JSON lines (for sync)
   herdr-sessionsearch import          read JSON lines from stdin
 
 In the search, `m:NAME` and `a:AGENT` filter by machine and agent.";
+
+/// Splits `args` at the first `--`: what comes before it may hold options,
+/// and what comes after it is taken literally.
+fn split_options(args: &[String]) -> (Vec<String>, Vec<String>) {
+    match args.iter().position(|a| a == "--") {
+        Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
+        None => (args.to_vec(), Vec::new()),
+    }
+}
+
+/// The words, `--json` and `--limit` of a `search`.
+fn search_args(args: &[String]) -> Result<(Vec<String>, bool, usize)> {
+    let (mut head, tail) = split_options(args);
+    let json = take_switch(&mut head, "--json");
+    let limit = take_limit(&mut head, 50)?;
+    head.extend(tail);
+    Ok((head, json, limit))
+}
+
+/// Takes `--name VALUE` out of `args`.
+fn take_flag(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
+    let Some(i) = args.iter().position(|a| a == name) else {
+        return Ok(None);
+    };
+    if i + 1 >= args.len() {
+        bail!("{name} needs a value");
+    }
+    let value = args.remove(i + 1);
+    args.remove(i);
+    Ok(Some(value))
+}
+
+/// Takes a switch such as `--json` out of `args`.
+fn take_switch(args: &mut Vec<String>, name: &str) -> bool {
+    let found = args.iter().any(|a| a == name);
+    args.retain(|a| a != name);
+    found
+}
+
+fn take_limit(args: &mut Vec<String>, default: usize) -> Result<usize> {
+    take_flag(args, "--limit")?
+        .map_or(Ok(default), |n| n.parse())
+        .context("--limit needs a number")
+}
+
+fn print_json(cfg: &Config, me: &str, hits: &[Hit]) -> Result<()> {
+    // Asking Herdr for its machines is slow, so only when a session needs it.
+    let all = if hits.iter().any(|h| h.machine != me) {
+        cfg.reachable()
+    } else {
+        Vec::new()
+    };
+    let list: Vec<_> = hits
+        .iter()
+        .map(|h| h.json(me, Some(&cfg.target(&all, &h.machine))))
+        .collect();
+    let mut out = stdout().lock();
+    serde_json::to_writer(&mut out, &list)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+/// `MACHINE AGENT ID` of a summary command.
+fn session_args(args: &[String]) -> Result<(&str, Agent, &str)> {
+    let [machine, agent, id] = args else {
+        bail!("expected MACHINE AGENT ID\n\n{USAGE}");
+    };
+    let agent = Agent::from_str(agent).with_context(|| format!("unknown agent {agent}"))?;
+    Ok((machine, agent, id))
+}
+
+fn summary(mut args: Vec<String>) -> Result<()> {
+    let verb = (!args.is_empty()).then(|| args.remove(0));
+    let (mut args, tail) = split_options(&args);
+    let json = take_switch(&mut args, "--json");
+    let model = take_flag(&mut args, "--model")?;
+    args.extend(tail);
+    let (machine, agent, id) = session_args(&args)?;
+    let ix = Index::open()?;
+    match verb.as_deref() {
+        Some("get") => {
+            let found = ix.summary(machine, agent, id)?;
+            if json {
+                println!("{}", serde_json::to_string(&found)?);
+            } else if let Some(s) = found {
+                println!("{}", s.summary);
+            } else {
+                std::process::exit(1);
+            }
+        }
+        Some("put") => {
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text)?;
+            ix.put_summary(
+                machine,
+                agent,
+                id,
+                text.trim(),
+                model.as_deref().unwrap_or(""),
+            )?;
+        }
+        Some("text") => print!("{}", ix.conversation(machine, agent, id)?),
+        _ => bail!("expected get, put or text\n\n{USAGE}"),
+    }
+    Ok(())
+}
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -525,19 +642,19 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("export") => {
-            let since = match args.get(1).map(String::as_str) {
-                Some("--since") => args
-                    .get(2)
-                    .context("--since needs a number")?
-                    .parse()
-                    .context("--since")?,
-                Some(a) => bail!("unknown argument {a}"),
-                None => 0,
-            };
+            let mut rest = args[1..].to_vec();
+            let since = take_flag(&mut rest, "--since")?
+                .map_or(Ok(0), |n| n.parse())
+                .context("--since")?;
+            let with = take_flag(&mut rest, "--with")?
+                .map_or(Ok(index::With::default()), |l| index::With::parse(&l))?;
+            if let Some(a) = rest.first() {
+                bail!("unknown argument {a}");
+            }
             let mut ix = Index::open()?;
             ix.scan(&me)?;
             let mut out = std::io::BufWriter::new(stdout().lock());
-            ix.export(since, |r| {
+            ix.export(since, with, |r| {
                 serde_json::to_writer(&mut out, &r)?;
                 out.write_all(b"\n")?;
                 Ok(())
@@ -546,18 +663,85 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("import") => {
-            let (n, _) = Index::open()?.import(&me, sync::records(std::io::stdin().lock()))?;
+            let skipped = std::cell::Cell::new(0);
+            let (n, _) =
+                Index::open()?.import(&me, sync::records(std::io::stdin().lock(), &skipped))?;
+            sync::report_skipped(&skipped);
             eprintln!("{n} sessions imported");
             Ok(())
         }
         Some("search") => {
+            let (rest, json, limit) = search_args(&args[1..])?;
             let mut ix = Index::open()?;
             ix.scan(&me)?;
-            match print_hits(&ix.search(&args[1..].join(" "), 50)?) {
+            let hits = ix.find(&rest.join(" "), limit, json)?;
+            if json {
+                return print_json(&cfg, &me, &hits);
+            }
+            match print_hits(&hits) {
                 Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
                 _ => Ok(()),
             }
         }
+        Some("list") => {
+            let (mut rest, tail) = split_options(&args[1..]);
+            if !take_switch(&mut rest, "--json") {
+                bail!("list only prints JSON: pass --json");
+            }
+            let limit = take_limit(&mut rest, 500)?;
+            let mut filters = Vec::new();
+            for (flag, key) in [("--machine", "m"), ("--agent", "a")] {
+                if let Some(v) = take_flag(&mut rest, flag)? {
+                    filters.push(format!("{key}:{v}"));
+                }
+            }
+            if let Some(a) = rest.first().or(tail.first()) {
+                bail!("unknown argument {a}");
+            }
+            let mut ix = Index::open()?;
+            ix.scan(&me)?;
+            print_json(&cfg, &me, &ix.find(&filters.join(" "), limit, true)?)
+        }
+        Some("summary") => summary(args[1..].to_vec()),
         Some(a) => bail!("unknown command {a}\n\n{USAGE}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn search_reads_options_only_before_the_double_dash() {
+        let (w, json, limit) = search_args(&words(&["--json", "--limit", "5", "foo"])).unwrap();
+        assert_eq!((w, json, limit), (words(&["foo"]), true, 5));
+        let (w, json, limit) =
+            search_args(&words(&["--json", "--", "--limit", "5", "--json", "-x"])).unwrap();
+        assert_eq!(w, words(&["--limit", "5", "--json", "-x"]));
+        assert!(json);
+        assert_eq!(limit, 50);
+        let (w, json, _) = search_args(&words(&["--", "--json"])).unwrap();
+        assert_eq!((w, json), (words(&["--json"]), false));
+    }
+
+    #[test]
+    fn flags_and_positionals_split_at_the_double_dash() {
+        let (head, tail) = split_options(&words(&["--model", "m", "--", "--odd", "x"]));
+        assert_eq!(
+            (head, tail),
+            (words(&["--model", "m"]), words(&["--odd", "x"]))
+        );
+        let (head, tail) = split_options(&words(&["a", "b"]));
+        assert_eq!((head, tail), (words(&["a", "b"]), Vec::new()));
+        // Positional arguments after `--` may start with a dash.
+        let (mut head, tail) = split_options(&words(&["--json", "--", "thor", "claude", "-id"]));
+        assert!(take_switch(&mut head, "--json"));
+        head.extend(tail);
+        let (m, a, id) = session_args(&head).unwrap();
+        assert_eq!((m, a, id), ("thor", Agent::Claude, "-id"));
     }
 }
