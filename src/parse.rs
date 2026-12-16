@@ -77,6 +77,9 @@ pub struct Message {
 pub struct Session {
     pub id: String,
     pub cwd: String,
+    /// The git branch the session was last on; empty when unknown.
+    #[serde(default)]
+    pub branch: String,
     pub title: String,
     pub started: i64,
     pub updated: i64,
@@ -220,6 +223,9 @@ pub fn parse(agent: Agent, path: &Path, log: &str) -> Option<Session> {
                         if b.session.cwd.is_empty() {
                             b.session.cwd = v["cwd"].as_str().unwrap_or_default().into();
                         }
+                        if let Some(br) = v["gitBranch"].as_str().filter(|b| !b.is_empty()) {
+                            b.session.branch = br.into();
+                        }
                         b.push(
                             role,
                             ts(&v["timestamp"]),
@@ -243,6 +249,7 @@ pub fn parse(agent: Agent, path: &Path, log: &str) -> Option<Session> {
                     (Some("session_meta"), _) => {
                         b.session.id = p["id"].as_str().unwrap_or_default().into();
                         b.session.cwd = p["cwd"].as_str().unwrap_or_default().into();
+                        b.session.branch = p["git"]["branch"].as_str().unwrap_or_default().into();
                         b.time(ts(&p["timestamp"]).or(t));
                     }
                     (Some("event_msg"), Some("user_message")) => {
@@ -304,7 +311,7 @@ mod tests {
 
     #[test]
     fn claude_skips_meta_sidechains_and_tools() {
-        let log = r#"{"type":"user","cwd":"/r","timestamp":"2026-01-01T10:00:00Z","message":{"content":"fix the build"}}
+        let log = r#"{"type":"user","cwd":"/r","gitBranch":"feat/x","timestamp":"2026-01-01T10:00:00Z","message":{"content":"fix the build"}}
 {"type":"user","isMeta":true,"message":{"content":"reminder"}}
 {"type":"assistant","timestamp":"2026-01-01T10:01:00Z","message":{"content":[{"type":"text","text":"Done"},{"type":"tool_use"}]}}
 {"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}
@@ -318,6 +325,7 @@ mod tests {
         let texts: Vec<_> = s.messages.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(texts, ["fix the build", "Done"]);
         assert_eq!(s.updated - s.started, 60);
+        assert_eq!(s.branch, "feat/x");
     }
 
     #[test]
